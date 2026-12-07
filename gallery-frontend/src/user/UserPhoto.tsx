@@ -5,7 +5,7 @@ import { useTranslation, Trans } from 'react-i18next';
 import {Buffer} from 'buffer';
 import axios from 'axios';
 import './UserPhoto.css';
-import { sendGenerateImageCommand, sendUserAgreementCommand, uuidX } from './apiUtils';
+import { getAuthHeaders, sendUserAgreementCommand } from './apiUtils';
 import PrivacyModal from './PrivacyModal';
 
 const historical_periods = [
@@ -67,23 +67,29 @@ const UserPhoto = ({ signOut, user }) => {
   };
 
   const uploadImage = () => {
-    const uuid = uuidX(user.username);
     setUploadProgress1(1);
+    // The backend takes the user from the ID token, so userId is not sent.
     const requestBody = {
-      userId: user.username,
       theme: getRandomHistoricalPeriod(),
       gender: gender === 'M' ? 'male' : 'female',
       skin: skinTone
     };
 
-    fetch(process.env.REACT_APP_API_ENDPOINT+`/images/upload`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(requestBody)
-    })
-      .then(response => response.json())
+    getAuthHeaders()
+      .then(authHeaders => fetch(process.env.REACT_APP_API_ENDPOINT+`/images/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
+        body: JSON.stringify(requestBody)
+      }))
+      .then(response => {
+        if (!response.ok) {
+          throw new Error(`Upload request failed with status ${response.status}`);
+        }
+        return response.json();
+      })
       .then(data => {
         console.log('Fetched presigned data:', data);
         console.log('Fetched presigned url:', data.uploadUrl); 

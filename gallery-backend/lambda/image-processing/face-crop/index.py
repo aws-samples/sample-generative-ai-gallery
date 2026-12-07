@@ -52,11 +52,15 @@ def lambda_handler(event, context):
             ContentType="image/jpeg"
         )
         
+        # Privacy notice: the original photograph is deleted immediately upon processing.
+        s3_client.delete_object(Bucket=bucket_name, Key=source_object_key)
+
         return {
             'statusCode': 200,
             'body': json.dumps(f"Cropped face image saved successfully at {face_cropped_object_key}!")
         }
     else:
+        s3_client.delete_object(Bucket=bucket_name, Key=source_object_key)
         return {
             'statusCode': 200,
             'body': json.dumps("No faces detected in the image.")

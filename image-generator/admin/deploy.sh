@@ -1,60 +1,76 @@
 #!/bin/bash
+# Bedrock Gallery Admin deployment script
+#
+# Required environment variables:
+#   ADMIN_BUCKET           Existing private S3 bucket for the frontend and Lambda package
+#   IMAGE_BUCKET           S3 bucket that holds the generated base images
+#   COGNITO_DOMAIN_PREFIX  Globally unique prefix for the Cognito sign-in domain
+# Optional:
+#   AWS_REGION (default us-east-1), STAGE (default prod), STACK_NAME (default bedrock-gallery-admin)
+#   IMAGE_PREFIX (default images/base-image/), BASE_RESOURCE_TABLE (default ddb-amazon-bedrock-gallery-base-resource)
 
-# Bedrock Gallery Admin Deployment Script
+set -euo pipefail
 
-set -e
+: "${ADMIN_BUCKET:?set ADMIN_BUCKET}"
+: "${IMAGE_BUCKET:?set IMAGE_BUCKET}"
+: "${COGNITO_DOMAIN_PREFIX:?set COGNITO_DOMAIN_PREFIX}"
+AWS_REGION="${AWS_REGION:-us-east-1}"
+STAGE="${STAGE:-prod}"
+STACK_NAME="${STACK_NAME:-bedrock-gallery-admin}"
+IMAGE_PREFIX="${IMAGE_PREFIX:-images/base-image/}"
+BASE_RESOURCE_TABLE="${BASE_RESOURCE_TABLE:-ddb-amazon-bedrock-gallery-base-resource}"
 
-echo "🚀 Starting deployment of Bedrock Gallery Admin..."
+cd "$(dirname "$0")"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Check if serverless is installed
-if ! command -v serverless &> /dev/null; then
-    echo "❌ Serverless Framework not found. Installing..."
-    npm install -g serverless
-fi
+echo "📦 Packaging Lambda..."
+zip -q -j "$WORK_DIR/lambda_api.zip" lambda_api.py
+CODE_HASH="$(shasum -a 256 "$WORK_DIR/lambda_api.zip" | cut -c1-12)"
+LAMBDA_CODE_KEY="lambda/lambda_api-${CODE_HASH}.zip"
+aws s3 cp "$WORK_DIR/lambda_api.zip" "s3://${ADMIN_BUCKET}/${LAMBDA_CODE_KEY}" --region "$AWS_REGION"
 
-# Check if required plugins are installed
-if [ ! -d "node_modules" ]; then
-    echo "📦 Installing Serverless plugins..."
-    npm init -y
-    npm install serverless-python-requirements
-fi
+echo "🔧 Deploying stack ${STACK_NAME}..."
+aws cloudformation deploy \
+    --region "$AWS_REGION" \
+    --stack-name "$STACK_NAME" \
+    --template-file template.yaml \
+    --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+    --parameter-overrides \
+        Stage="$STAGE" \
+        AdminBucketName="$ADMIN_BUCKET" \
+        LambdaCodeKey="$LAMBDA_CODE_KEY" \
+        ImageBucketName="$IMAGE_BUCKET" \
+        ImagePrefix="$IMAGE_PREFIX" \
+        BaseResourceTableName="$BASE_RESOURCE_TABLE" \
+        CognitoDomainPrefix="$COGNITO_DOMAIN_PREFIX"
 
-# Deploy the API
-echo "🔧 Deploying API to AWS Lambda..."
-serverless deploy --stage prod
+output() {
+    aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$STACK_NAME" \
+        --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+}
+API_URL="$(output ApiUrl)"
+CLOUDFRONT_URL="$(output CloudFrontUrl)"
+DISTRIBUTION_ID="$(output CloudFrontDistributionId)"
+COGNITO_DOMAIN="$(output CognitoDomain)"
+CLIENT_ID="$(output UserPoolClientId)"
 
-# Get the outputs
-echo "📋 Getting deployment outputs..."
-API_URL=$(serverless info --stage prod --verbose | grep -o 'https://[^/]*\.execute-api\.[^/]*\.amazonaws\.com/prod' | head -1)
-CLOUDFRONT_URL=$(serverless info --stage prod --verbose | grep -A 10 "Stack Outputs" | grep "CloudFrontURL:" | cut -d' ' -f2)
-FRONTEND_BUCKET=$(serverless info --stage prod --verbose | grep -A 10 "Stack Outputs" | grep "FrontendBucket:" | cut -d' ' -f2)
+echo "🔧 Writing frontend configuration..."
+cp -R frontend "$WORK_DIR/frontend"
+sed -i.bak \
+    -e "s|BASE_URL: ''|BASE_URL: '${API_URL}'|" \
+    -e "s|COGNITO_DOMAIN: ''|COGNITO_DOMAIN: '${COGNITO_DOMAIN}'|" \
+    -e "s|CLIENT_ID: ''|CLIENT_ID: '${CLIENT_ID}'|" \
+    "$WORK_DIR/frontend/js/config.js"
+rm "$WORK_DIR/frontend/js/config.js.bak"
 
-echo "✅ API deployed successfully!"
-echo "📍 API URL: $API_URL"
-echo "📍 CloudFront URL: $CLOUDFRONT_URL"
-echo "📍 Frontend Bucket: $FRONTEND_BUCKET"
+echo "📤 Uploading frontend..."
+aws s3 sync "$WORK_DIR/frontend/" "s3://${ADMIN_BUCKET}/frontend/" --delete --region "$AWS_REGION"
 
-# Update frontend config with production API URL
-echo "🔧 Updating frontend configuration..."
-sed -i.bak "s|BASE_URL: 'http://localhost:5001'|BASE_URL: '$API_URL'|g" frontend/js/config.js
-
-# Upload frontend to S3
-echo "📤 Uploading frontend to S3..."
-aws s3 sync frontend/ s3://$FRONTEND_BUCKET/ --delete
-
-# Invalidate CloudFront cache
 echo "🔄 Invalidating CloudFront cache..."
-DISTRIBUTION_ID=$(aws cloudfront list-distributions --query "DistributionList.Items[?Origins.Items[0].DomainName=='$FRONTEND_BUCKET.s3.amazonaws.com'].Id" --output text)
-if [ ! -z "$DISTRIBUTION_ID" ]; then
-    aws cloudfront create-invalidation --distribution-id $DISTRIBUTION_ID --paths "/*"
-fi
+aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" > /dev/null
 
-# Restore original config file
-mv frontend/js/config.js.bak frontend/js/config.js
-
-echo "🎉 Deployment completed successfully!"
-echo ""
-echo "🌐 Your admin panel is available at: $CLOUDFRONT_URL"
-echo "🔗 API endpoint: $API_URL"
-echo ""
-echo "⚠️  Note: It may take a few minutes for CloudFront to propagate changes."
+echo "🎉 Deployment completed."
+echo "🌐 Admin panel: ${CLOUDFRONT_URL}"
+echo "👤 Create an administrator (no self sign-up):"
+echo "   aws cognito-idp admin-create-user --region ${AWS_REGION} --user-pool-id $(output UserPoolId) --username <email>"

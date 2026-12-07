@@ -5,14 +5,20 @@ from aws_cdk import (
     aws_apigateway as apigw,
     aws_lambda as lambda_,
     aws_ssm as ssm,
-    aws_iam as iam
+    aws_iam as iam,
+    aws_cognito as cognito,
 )
 from constructs import Construct
-import os
+from stacks.retention import RETENTION_SECONDS
+
+# Stage-wide throttling caps the cost an authenticated caller can generate.
+THROTTLING_RATE_LIMIT = 10
+THROTTLING_BURST_LIMIT = 20
 
 class ApiGatewayApisStack(Stack):
-    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+    def __init__(self, scope: Construct, construct_id: str, user_pool: cognito.IUserPool, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
+        self.user_pool = user_pool
 
         # Retrieve S3 bucket name and object path from context
         self.s3_base_bucket_name = self.node.try_get_context("s3_base_bucket_name")
@@ -25,6 +31,10 @@ class ApiGatewayApisStack(Stack):
 
         # Create API Gateway
         self.api_gateway = self.create_api_gateway()
+
+        # Every route requires a valid Cognito ID token; the Lambdas take the user
+        # identity from the verified token claims, never from the request.
+        self.authorizer = self.create_authorizer("AmazonBedrockGalleryImageApiAuthorizer")
 
         # Create API resources: /apis/images/upload
         apis_resource = self.api_gateway.root.add_resource("apis")
@@ -44,7 +54,8 @@ class ApiGatewayApisStack(Stack):
         self.upload_resource.add_method(
             "POST",
             upload_image_integration,
-            authorization_type=apigw.AuthorizationType.NONE,
+            authorization_type=apigw.AuthorizationType.COGNITO,
+            authorizer=self.authorizer,
             method_responses=[
                 apigw.MethodResponse(
                     status_code="200",
@@ -72,7 +83,8 @@ class ApiGatewayApisStack(Stack):
         self.get_image_resource.add_method(
             "GET",
             get_image_integration,
-            authorization_type=apigw.AuthorizationType.NONE,
+            authorization_type=apigw.AuthorizationType.COGNITO,
+            authorizer=self.authorizer,
             method_responses=[
                 apigw.MethodResponse(
                     status_code="200",
@@ -98,12 +110,26 @@ class ApiGatewayApisStack(Stack):
             description="The URL of the API Gateway"
         )
 
+    def create_authorizer(self, construct_id):
+        """Create a Cognito user pool authorizer. Each RestApi needs its own instance."""
+        return apigw.CognitoUserPoolsAuthorizer(
+            self, construct_id,
+            cognito_user_pools=[self.user_pool]
+        )
+
+    def create_deploy_options(self):
+        return apigw.StageOptions(
+            throttling_rate_limit=THROTTLING_RATE_LIMIT,
+            throttling_burst_limit=THROTTLING_BURST_LIMIT
+        )
+
     def create_api_gateway(self):
         """Create and return the API Gateway."""
         return apigw.RestApi(
             self, "AmazonBedrockGalleryImageAPI",
             rest_api_name="AmazonBedrockGalleryImageAPI",
             description="This service processes images.",
+            deploy_options=self.create_deploy_options(),
             default_cors_preflight_options=apigw.CorsOptions(
                 allow_origins=apigw.Cors.ALL_ORIGINS,
                 allow_methods=apigw.Cors.ALL_METHODS,
@@ -123,14 +149,18 @@ class ApiGatewayApisStack(Stack):
                 allow_headers=apigw.Cors.DEFAULT_HEADERS
             ),
             endpoint_types=[apigw.EndpointType.EDGE],
-            deploy=True
+            deploy=True,
+            deploy_options=self.create_deploy_options()
         )
-        
+
+        agreement_authorizer = self.create_authorizer("AmazonBedrockGalleryUserAgreementApiAuthorizer")
+
         agree_resource = api.root.add_resource("agree")
         agree_resource.add_method(
-            "POST", 
+            "POST",
             apigw.LambdaIntegration(lambda_function),
-            authorization_type=apigw.AuthorizationType.NONE,
+            authorization_type=apigw.AuthorizationType.COGNITO,
+            authorizer=agreement_authorizer,
             method_responses=[
                 apigw.MethodResponse(
                     status_code="200",
@@ -191,7 +221,8 @@ class ApiGatewayApisStack(Stack):
                 "BUCKET_NAME": self.s3_base_bucket_name,
                 "OBJECT_PATH": object_path,
                 "DDB_AMAZON_BEDROCK_GALLERY_BASE_RESOURCE_TABLE_NAME": self.ddb_amazon_bedrock_gallery_base_resource_table_name,
-                "DDB_AMAZON_BEDROCK_GALLERY_PROCESS_TABLE_NAME": self.ddb_amazon_bedrock_gallery_process_table_name
+                "DDB_AMAZON_BEDROCK_GALLERY_PROCESS_TABLE_NAME": self.ddb_amazon_bedrock_gallery_process_table_name,
+                "RETENTION_SECONDS": str(RETENTION_SECONDS)
             },
             timeout=Duration.seconds(10),
             memory_size=1024

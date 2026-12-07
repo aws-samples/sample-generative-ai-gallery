@@ -18,7 +18,9 @@ class CognitoUserPoolStack(Stack):
         self.user_pool = cognito.UserPool(
             self, 'AmazonBedrockGalleryUserPool',
             user_pool_name=self.user_pool_name,
-            self_sign_up_enabled=True,
+            # Accounts are created by the event operator (see README). With self sign-up,
+            # anyone could create an account and call the upload API.
+            self_sign_up_enabled=False,
             sign_in_aliases=cognito.SignInAliases(
                 username=True
             ),

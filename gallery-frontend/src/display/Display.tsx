@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-quer
 import { TransitionGroup, CSSTransition } from 'react-transition-group';
 
 import "./Display.css";
+import { getAuthHeaders } from '../user/apiUtils';
 
 const endpoint = process.env.REACT_APP_API_ENDPOINT;
 
@@ -34,10 +35,16 @@ const DisplayComponent = () => {
 
   const { data } = useQuery({
     queryKey: [id],
-    queryFn: () =>
-      fetch(`${endpoint}/images/${id}`).then((res) =>
-        res.json()
-      ),
+    // The display must be signed in as the same user whose image it shows.
+    queryFn: async () => {
+      const res = await fetch(`${endpoint}/images/${encodeURIComponent(id ?? '')}`, {
+        headers: await getAuthHeaders()
+      });
+      if (!res.ok) {
+        throw new Error(`Image request failed with status ${res.status}`);
+      }
+      return res.json();
+    },
     refetchInterval: 5000,
   });
 

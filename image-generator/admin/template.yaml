@@ -9,13 +9,30 @@ Parameters:
     Description: Deployment stage
   AdminBucketName:
     Type: String
-    Default: bedrock-gallery-admin-prod-897729106229
-    Description: Existing S3 bucket name for admin panel
+    Description: Existing private S3 bucket that holds the admin frontend and the Lambda package
+  LambdaCodeKey:
+    Type: String
+    Default: lambda/lambda_api.zip
+    Description: S3 key of the Lambda package in AdminBucketName (deploy.sh uploads a content-hashed key)
+  ImageBucketName:
+    Type: String
+    Description: S3 bucket that holds the generated base images
+  ImagePrefix:
+    Type: String
+    Default: images/base-image/
+    Description: Prefix of the base images in ImageBucketName
+  BaseResourceTableName:
+    Type: String
+    Default: ddb-amazon-bedrock-gallery-base-resource
+    Description: DynamoDB table that holds the base image metadata
+  CognitoDomainPrefix:
+    Type: String
+    Description: Globally unique prefix for the Cognito hosted sign-in domain of the admin panel
 
 Globals:
   Function:
     Timeout: 30
-    Runtime: python3.9
+    Runtime: python3.12
     Environment:
       Variables:
         FLASK_ENV: production
@@ -26,10 +43,16 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "bedrock-gallery-admin-api-${Stage}"
-      CodeUri: 
+      CodeUri:
         Bucket: !Ref AdminBucketName
-        Key: lambda/lambda_api.zip
+        Key: !Ref LambdaCodeKey
       Handler: lambda_api.lambda_handler
+      Environment:
+        Variables:
+          IMAGE_BUCKET_NAME: !Ref ImageBucketName
+          IMAGE_PREFIX: !Ref ImagePrefix
+          BASE_RESOURCE_TABLE_NAME: !Ref BaseResourceTableName
+          ALLOWED_ORIGIN: !Sub "https://${CloudFrontDistribution.DomainName}"
       Events:
         ApiEvent:
           Type: Api
@@ -51,14 +74,65 @@ Resources:
                 - s3:ListBucket
                 - s3:DeleteObject
               Resource:
-                - "arn:aws:s3:::amazon-bedrock-gallery-global-f0154ca1"
-                - "arn:aws:s3:::amazon-bedrock-gallery-global-f0154ca1/*"
+                - !Sub "arn:aws:s3:::${ImageBucketName}"
+                - !Sub "arn:aws:s3:::${ImageBucketName}/${ImagePrefix}*"
             - Effect: Allow
               Action:
                 - dynamodb:Query
                 - dynamodb:DeleteItem
               Resource:
-                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ddb-amazon-bedrock-gallery-base-resource"
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${BaseResourceTableName}"
+
+  # Cognito user pool for administrators. Accounts are created by an operator only.
+  AdminUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "bedrock-gallery-admin-${Stage}"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  AdminUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref AdminUserPool
+
+  # Public client for the browser: authorization code flow; the frontend uses PKCE.
+  AdminUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref AdminUserPool
+      ClientName: !Sub "bedrock-gallery-admin-${Stage}"
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs:
+        - !Sub "https://${CloudFrontDistribution.DomainName}/"
+      LogoutURLs:
+        - !Sub "https://${CloudFrontDistribution.DomainName}/"
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+      PreventUserExistenceErrors: ENABLED
 
   # API Gateway
   ApiGateway:
@@ -66,10 +140,29 @@ Resources:
     Properties:
       Name: !Sub "bedrock-gallery-admin-api-${Stage}"
       StageName: !Ref Stage
+      # Every route requires a valid ID token from the admin user pool.
+      Auth:
+        DefaultAuthorizer: AdminCognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          AdminCognitoAuthorizer:
+            UserPoolArn: !GetAtt AdminUserPool.Arn
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
       Cors:
         AllowMethods: "'GET,POST,DELETE,OPTIONS'"
-        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
-        AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: !Sub "'https://${CloudFrontDistribution.DomainName}'"
+      # Let the browser read 401/403 responses so the frontend can send the user to sign in.
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'https://${CloudFrontDistribution.DomainName}'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
 
   # CloudFront Origin Access Control
   OriginAccessControl:
@@ -94,14 +187,7 @@ Resources:
               OriginAccessIdentity: ""
             OriginAccessControlId: !Ref OriginAccessControl
             OriginPath: /frontend
-          # API Gateway origin
-          - Id: ApiOrigin
-            DomainName: !Sub "${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com"
-            CustomOriginConfig:
-              HTTPPort: 443
-              OriginProtocolPolicy: https-only
-            OriginPath: !Sub "/${Stage}"
-        
+
         Enabled: true
         DefaultRootObject: index.html
         
@@ -117,27 +203,7 @@ Resources:
             - HEAD
           Compress: true
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # Managed-CachingOptimized
-        
-        # API behavior
-        CacheBehaviors:
-          - PathPattern: /api/*
-            TargetOriginId: ApiOrigin
-            ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods:
-              - GET
-              - HEAD
-              - OPTIONS
-              - PUT
-              - POST
-              - PATCH
-              - DELETE
-            CachedMethods:
-              - GET
-              - HEAD
-            Compress: true
-            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # Managed-CachingDisabled
-            OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf  # Managed-CORS-S3Origin
-        
+
         PriceClass: PriceClass_100
         
         CustomErrorResponses:
@@ -181,3 +247,19 @@ Outputs:
     Value: !Ref AdminBucketName
     Export:
       Name: !Sub "${AWS::StackName}-AdminBucket"
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID (for cache invalidation)
+    Value: !Ref CloudFrontDistribution
+
+  UserPoolId:
+    Description: Cognito user pool for administrators
+    Value: !Ref AdminUserPool
+
+  UserPoolClientId:
+    Description: Cognito app client used by the admin frontend
+    Value: !Ref AdminUserPoolClient
+
+  CognitoDomain:
+    Description: Cognito hosted sign-in domain
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"

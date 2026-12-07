@@ -364,6 +364,7 @@ class ImageGalleryApp {
 }
 
 // Initialize the app when DOM is loaded
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+    await auth.ensureSignedIn();
     new ImageGalleryApp();
 });

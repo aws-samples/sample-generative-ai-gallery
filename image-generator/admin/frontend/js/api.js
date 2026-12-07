@@ -4,6 +4,19 @@ class ImageGalleryAPI {
         this.baseURL = API_CONFIG.BASE_URL;
     }
 
+    // Sends the request with the signed-in user's ID token. A 401 means the token
+    // expired or was rejected, so start sign-in again.
+    async request(url, options = {}) {
+        const response = await fetch(url, {
+            ...options,
+            headers: { ...(options.headers || {}), ...auth.getAuthHeaders() }
+        });
+        if (response.status === 401) {
+            await auth.signIn();
+        }
+        return response;
+    }
+
     async fetchImages(params = {}) {
         try {
             const queryParams = new URLSearchParams();
@@ -19,7 +32,7 @@ class ImageGalleryAPI {
             if (params.historical_period) queryParams.append('historical_period', params.historical_period);
             if (params.artistic_style) queryParams.append('artistic_style', params.artistic_style);
             
-            const response = await fetch(`${this.baseURL}${API_CONFIG.ENDPOINTS.IMAGES}?${queryParams}`);
+            const response = await this.request(`${this.baseURL}${API_CONFIG.ENDPOINTS.IMAGES}?${queryParams}`);
             
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -35,7 +48,7 @@ class ImageGalleryAPI {
     async fetchImageDetail(key) {
         try {
             const encodedKey = encodeURIComponent(key);
-            const response = await fetch(`${this.baseURL}${API_CONFIG.ENDPOINTS.IMAGE_DETAIL}/${encodedKey}`);
+            const response = await this.request(`${this.baseURL}${API_CONFIG.ENDPOINTS.IMAGE_DETAIL}/${encodedKey}`);
             
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -51,7 +64,7 @@ class ImageGalleryAPI {
     async deleteImage(key) {
         try {
             const encodedKey = encodeURIComponent(key);
-            const response = await fetch(`${this.baseURL}${API_CONFIG.ENDPOINTS.DELETE_IMAGE}/${encodedKey}`, {
+            const response = await this.request(`${this.baseURL}${API_CONFIG.ENDPOINTS.DELETE_IMAGE}/${encodedKey}`, {
                 method: 'DELETE',
                 headers: {
                     'Content-Type': 'application/json'
@@ -71,7 +84,7 @@ class ImageGalleryAPI {
 
     async deleteMultipleImages(imageKeys) {
         try {
-            const response = await fetch(`${this.baseURL}${API_CONFIG.ENDPOINTS.DELETE_MULTIPLE}`, {
+            const response = await this.request(`${this.baseURL}${API_CONFIG.ENDPOINTS.DELETE_MULTIPLE}`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'

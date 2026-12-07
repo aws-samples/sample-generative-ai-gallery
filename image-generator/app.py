@@ -255,4 +255,5 @@ def delete_multiple():
     return redirect(url_for('index'))
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # Local development only: bind to loopback so the debugger is not reachable from the network.
+    app.run(debug=True, host='127.0.0.1', port=5000)
