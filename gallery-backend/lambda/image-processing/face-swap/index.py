@@ -4,6 +4,7 @@ import os
 import urllib.parse
 
 ddb_client = boto3.client('dynamodb')
+s3_client = boto3.client('s3')
 sagemaker_runtime = boto3.client('sagemaker-runtime')
 
 BUCKET_NAME = os.environ['BUCKET_NAME']
@@ -53,6 +54,9 @@ def lambda_handler(event, context):
         ContentType='application/json',
         Body=json.dumps(request_body)
     )
+
+    # The endpoint uploads the result before it responds, so the cropped face is no longer needed.
+    s3_client.delete_object(Bucket=bucket_name, Key=source_object_key)
     
     return {
         'statusCode': 200,

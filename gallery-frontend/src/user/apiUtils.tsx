@@ -1,4 +1,16 @@
 import axios from 'axios';
+import { fetchAuthSession } from 'aws-amplify/auth';
+
+// The backend APIs use a Cognito user pool authorizer and identify the caller from
+// the ID token, so every request must carry it.
+export const getAuthHeaders = async () => {
+  const { tokens } = await fetchAuthSession();
+  const idToken = tokens?.idToken?.toString();
+  if (!idToken) {
+    throw new Error('Not signed in.');
+  }
+  return { Authorization: idToken };
+};
 
 export const uuidX = (username) => {
   return `${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${new Date().toISOString().slice(11, 19).replace(/:/g, "")}-${username}`;
@@ -39,7 +51,6 @@ export const sendUserAgreementCommand = async (presignedUrl4Put, username, agree
       id,
       name: agreementUserName,
       agree: 'Y',
-      userId: username,
       savedAt: requestedAt,
     };
 
@@ -48,6 +59,7 @@ export const sendUserAgreementCommand = async (presignedUrl4Put, username, agree
     const config = {
       headers: {
         'Content-Type': 'application/json',
+        ...(await getAuthHeaders()),
       },
       onUploadProgress: (progressEvent) => {
         const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);

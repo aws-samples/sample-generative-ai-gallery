@@ -1,9 +1,8 @@
 import boto3
 import json
-import uuid
 import os
-from datetime import datetime
-from typing import Dict, Any
+import time
+from typing import Dict, Any, Optional
 
 s3_client = boto3.client('s3')
 ddb_client = boto3.client('dynamodb')
@@ -22,6 +21,11 @@ def create_response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
         }
     }
 
+def get_authenticated_username(event: Dict[str, Any]) -> Optional[str]:
+    """Return the username from the Cognito claims verified by the API Gateway authorizer."""
+    claims = (event.get('requestContext') or {}).get('authorizer', {}).get('claims') or {}
+    return claims.get('cognito:username')
+
 def generate_presigned_url(object_key: str) -> str:
     return s3_client.generate_presigned_url(
         'get_object',
@@ -30,39 +34,45 @@ def generate_presigned_url(object_key: str) -> str:
             'Key': object_key,
             'ResponseContentType': 'image/jpeg'
         },
-        ExpiresIn='300'
+        ExpiresIn=300
     )
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     if event['httpMethod'] == 'OPTIONS':
         return create_response(200, {})
-    
+
     if event['httpMethod'] != 'GET':
         return create_response(405, {'error': f"{event['httpMethod']} Methods are not allowed."})
-    
-    try:
-        # path parameter에서 userId 가져오기
-        path_parameters = event.get('pathParameters', {})
-        user_id = path_parameters.get('userId')
 
+    try:
+        # The caller identity comes only from the verified token, never from the request.
+        user_id = get_authenticated_username(event)
         if not user_id:
-            return create_response(400, {'error': 'Bad Request: userId is required.'})
-        
-        # DynamoDB에서 user_id에 해당하는 아이템 조회
+            return create_response(401, {'error': 'Unauthorized'})
+
+        # The path parameter is kept for URL compatibility, but it must match the caller.
+        path_parameters = event.get('pathParameters') or {}
+        requested_user_id = path_parameters.get('userId')
+        if requested_user_id and requested_user_id != user_id:
+            return create_response(403, {'error': 'Forbidden'})
+
         response = ddb_client.get_item(
             TableName=DDB_AMAZON_BEDROCK_GALLERY_DISPLAY_TABLE_NAME,
             Key={
                 'PK': {'S': f'#USERID#{user_id}'}
             }
         )
-        
-        # 조회된 아이템이 있는지 확인
+
         item = response.get('Item')
         if not item:
-            return create_response(404, {'error': 'User not found'})
+            return create_response(404, {'error': 'Image not found'})
+
+        # DynamoDB TTL deletes lazily, so enforce the retention window here as well.
+        expires_at = item.get('expires_at', {}).get('N')
+        if not expires_at or int(expires_at) <= int(time.time()):
+            return create_response(404, {'error': 'Image not found'})
 
         uuid = item.get('uuid', {}).get('S')
-        base_image_object_key = item.get('base_image_object_key', {}).get('S')
         result_object_key = item.get('result_object_key', {}).get('S')
         theme = item.get('theme', {}).get('S')
         gender = item.get('gender', {}).get('S')
@@ -81,4 +91,5 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         })
 
     except Exception as e:
-        return create_response(500, {'error': f'Internal server error: {str(e)}'})
+        print(f'Error: {str(e)}')
+        return create_response(500, {'error': 'Internal server error'})

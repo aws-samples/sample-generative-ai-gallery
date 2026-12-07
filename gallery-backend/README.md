@@ -46,6 +46,8 @@ The project consists of the following stacks:
   - Image Upload API (/apis/images/upload)
   - Image Retrieval API (/apis/images/{userId})
   - User Agreement API (/agree)
+  - Cognito user pool authorizer on every route; the caller is taken from the ID token
+  - Stage throttling
   - CORS configuration and permission management
   - Lambda integration
 
@@ -72,6 +74,7 @@ The project consists of the following stacks:
     - Face Crop Lambda: Face image cropping processing
     - Face Swap Lambda: Face swapping processing
     - Face Swap Completion Lambda: Face swap completion handling
+    - Retention Cleanup Lambda: Deletes attendee images older than the retention window (every 5 minutes)
   - S3 event-based automated processing configuration
 
 ### 7. S3 Stacks
@@ -93,7 +96,11 @@ Before deploying this application:
    }
    ```
 
-2. It is recommended to deploy this application in the **us-west-2** region for optimal performance and compatibility.
+2. Set the user-image prefixes `s3_face_images_path`, `s3_face_cropped_images_path`, `s3_face_swapped_images_path` and `s3_result_images_path` in `cdk.context.json`. `cdk synth` fails if any of them is empty, because the retention cleanup job deletes everything under these prefixes. Base images must live under a different prefix.
+
+3. It is recommended to deploy this application in the **us-west-2** region for optimal performance and compatibility.
+
+4. All APIs require a Cognito ID token and self sign-up is disabled. Create the kiosk and display accounts yourself after deployment. See [Security and Data Handling](../README.md#security-and-data-handling).
 
 ## Useful commands
 

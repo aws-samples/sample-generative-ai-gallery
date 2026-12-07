@@ -6,6 +6,7 @@ A serverless admin panel for managing Bedrock-generated images with secure S3 + 
 
 - **Backend**: AWS Lambda + API Gateway (Pure Python API)
 - **Frontend**: Static HTML/CSS/JS hosted on S3 + CloudFront
+- **Authentication**: Amazon Cognito user pool (hosted UI, authorization code flow with PKCE) and an API Gateway Cognito authorizer
 - **Security**: Private S3 bucket with CloudFront Origin Access Control (OAC)
 
 ## Features
@@ -15,6 +16,7 @@ A serverless admin panel for managing Bedrock-generated images with secure S3 + 
 - ✅ Bulk image deletion
 - ✅ Individual image management
 - ✅ Responsive design
+- ✅ Sign-in required for every API call
 - ✅ Secure deployment (no public S3 access)
 - ✅ Pure Python Lambda (no external dependencies)
 
@@ -22,7 +24,7 @@ A serverless admin panel for managing Bedrock-generated images with secure S3 + 
 
 ### 1. Use Existing Flask App for Local Testing
 
-For local development and testing, simply use the existing Flask application in the parent directory:
+For local development and testing, use the Flask application in the parent directory. It listens on `127.0.0.1` only and has no authentication, so do not expose it to a network.
 
 ```bash
 # Navigate to the main image-generator directory
@@ -30,79 +32,80 @@ cd ../
 python app.py
 ```
 
-The Flask app will start at `http://localhost:5000` with all the same functionality as the production admin panel.
+The Flask app will start at `http://localhost:5000` with the same functionality as the production admin panel.
 
 ### 2. Update Frontend Configuration for Local Testing
 
-Update `frontend/js/config.js` to point to the local Flask server:
+Update `frontend/js/config.js` to point to the local Flask server and skip sign-in:
 
 ```javascript
 const API_CONFIG = {
     BASE_URL: 'http://localhost:5000',  // Local Flask server
-    // BASE_URL: 'https://5yi9e07ex6.execute-api.us-east-1.amazonaws.com/prod',  // Production
     // ...
 };
+
+const AUTH_CONFIG = {
+    // ...
+    LOCAL_DEV_NO_AUTH: true  // Local Flask app only. Never deploy this value.
+};
 ```
+
+`LOCAL_DEV_NO_AUTH` only stops the frontend from redirecting to the sign-in page. The deployed API rejects every request without a valid token regardless of this value.
 
 ### 3. Serve Frontend Locally
 
 ```bash
 cd frontend
-python -m http.server 8000
+python -m http.server 8000 --bind 127.0.0.1
 ```
 
 Access the admin panel at `http://localhost:8000`
-
-**Perfect for Development**: The existing Flask app (`../app.py`) provides identical functionality to the production admin panel, making local development seamless without any Lambda setup!
 
 ## Production Deployment
 
 ### Prerequisites
 
 1. AWS CLI configured with appropriate permissions
-2. Existing S3 bucket and DynamoDB table (from main app)
+2. Existing S3 bucket and DynamoDB table (from the image generator)
+3. An existing private S3 bucket for the admin frontend and the Lambda package
 
 ### Deploy
 
 ```bash
+ADMIN_BUCKET=<admin-bucket> \
+IMAGE_BUCKET=<image-bucket> \
+COGNITO_DOMAIN_PREFIX=<globally-unique-prefix> \
+AWS_REGION=us-east-1 \
 ./deploy.sh
 ```
 
 This script will:
-1. Deploy the API to AWS Lambda
-2. Create a private S3 bucket for frontend
-3. Set up CloudFront distribution with OAC
-4. Upload frontend files to S3
-5. Configure proper security settings
+1. Package `lambda_api.py` and upload it to the admin bucket
+2. Deploy `template.yaml`: API Gateway with a Cognito authorizer, the Lambda function, the admin Cognito user pool and hosted sign-in domain, and CloudFront with OAC
+3. Write the API URL and Cognito settings into the uploaded copy of `frontend/js/config.js`
+4. Upload the frontend to S3 and invalidate the CloudFront cache
 
-### Manual Deployment Steps
+Optional variables: `STAGE` (default `prod`), `STACK_NAME` (default `bedrock-gallery-admin`), `IMAGE_PREFIX` (default `images/base-image/`), `BASE_RESOURCE_TABLE` (default `ddb-amazon-bedrock-gallery-base-resource`).
 
-If you prefer manual deployment:
+### Create administrator accounts
 
-#### 1. Deploy API
-
-```bash
-aws cloudformation deploy --template-file template.yaml --stack-name bedrock-gallery-admin --capabilities CAPABILITY_IAM --parameter-overrides Stage=prod AdminBucketName=your-bucket-name --region us-east-1
-```
-
-#### 2. Update Frontend Config
-
-Update `frontend/js/config.js` with your API Gateway URL:
-
-```javascript
-const API_CONFIG = {
-    BASE_URL: 'https://your-api-gateway-url.execute-api.us-east-1.amazonaws.com/prod',
-    // ...
-};
-```
-
-#### 3. Upload Frontend
+Self sign-up is disabled. Create each administrator yourself. Cognito emails them a temporary password:
 
 ```bash
-aws s3 sync frontend/ s3://your-frontend-bucket/frontend/ --delete
+aws cognito-idp admin-create-user \
+    --region <region> \
+    --user-pool-id <UserPoolId stack output> \
+    --username <admin-email>
 ```
 
 ## Security Features
+
+### Authentication and Authorization
+- ✅ Every API route requires a valid ID token from the admin user pool (API Gateway Cognito authorizer)
+- ✅ The Lambda function also rejects requests that carry no verified claims
+- ✅ Only objects under `ImagePrefix` can be read or deleted (IAM policy and Lambda check)
+- ✅ Administrator accounts are created by an operator only
+- ✅ API stage throttling (10 requests/second, burst 20)
 
 ### S3 Security
 - ✅ Block all public access
@@ -111,9 +114,9 @@ aws s3 sync frontend/ s3://your-frontend-bucket/frontend/ --delete
 - ✅ Bucket policy restricts access to CloudFront only
 
 ### API Security
-- ✅ CORS properly configured
+- ✅ CORS limited to the CloudFront domain of the admin panel
 - ✅ IAM roles with minimal permissions
-- ✅ HTTPS only via CloudFront
+- ✅ HTTPS only
 
 ### CloudFront Security
 - ✅ HTTPS redirect enforced
@@ -122,45 +125,21 @@ aws s3 sync frontend/ s3://your-frontend-bucket/frontend/ --delete
 
 ## Configuration
 
-### AWS Resources Required
+### Stack Parameters
 
-- S3 bucket: `amazon-bedrock-gallery-global-f0154ca1` (images)
-- DynamoDB table: `ddb-amazon-bedrock-gallery-base-resource` (metadata)
+| Parameter | Description |
+|---|---|
+| `AdminBucketName` | Private bucket for the frontend (`frontend/`) and the Lambda package (`lambda/`) |
+| `ImageBucketName` | Bucket that holds the generated base images |
+| `ImagePrefix` | Prefix of the base images (default `images/base-image/`) |
+| `BaseResourceTableName` | DynamoDB table with the base image metadata |
+| `CognitoDomainPrefix` | Prefix of the Cognito hosted sign-in domain |
 
-### IAM Permissions
-
-The Lambda function needs:
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "s3:GetObject",
-                "s3:ListBucket",
-                "s3:DeleteObject"
-            ],
-            "Resource": [
-                "arn:aws:s3:::amazon-bedrock-gallery-global-f0154ca1",
-                "arn:aws:s3:::amazon-bedrock-gallery-global-f0154ca1/*"
-            ]
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "dynamodb:Query",
-                "dynamodb:DeleteItem"
-            ],
-            "Resource": [
-                "arn:aws:dynamodb:us-east-1:*:table/ddb-amazon-bedrock-gallery-base-resource"
-            ]
-        }
-    ]
-}
-```
+The Lambda function gets `s3:GetObject`, `s3:ListBucket` and `s3:DeleteObject` on `ImageBucketName/ImagePrefix*`, and `dynamodb:Query` and `dynamodb:DeleteItem` on `BaseResourceTableName`. See `template.yaml`.
 
 ## API Endpoints
+
+All endpoints require an `Authorization: <ID token>` header.
 
 - `GET /api/images` - List images with filtering and pagination
 - `GET /api/images/{key}` - Get image details
@@ -171,6 +150,5 @@ The Lambda function needs:
 
 - CloudFront PriceClass_100 (US, Canada, Europe only)
 - Caching optimized for static assets
-- API caching disabled for dynamic content
 - Lambda timeout set to 30 seconds
 - Pure Python Lambda (minimal package size: 3KB)

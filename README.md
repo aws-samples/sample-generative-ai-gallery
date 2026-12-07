@@ -22,6 +22,43 @@ Key Components:
 - [Amazon SageMaker](https://aws.amazon.com/sagemaker/): Deploys the necessary model as an Endpoint to process image synthesis requests.
 - [Amazon Rekognition](https://aws.amazon.com/rekognition/): Detects faces in images and videos, and crops the relevant facial areas.
 
+## Security and Data Handling
+
+> [!IMPORTANT]
+> This repository is a sample built for event demonstrations. It is not production-ready. It processes photographs of people, which are personal data. Before you deploy it, review it against your own security, privacy and legal requirements, and obtain consent from every person whose photo you process.
+
+### Authentication and authorization
+
+- Every backend API (`POST /apis/images/upload`, `GET /apis/images/{userId}`, `POST /agree`) requires an Amazon Cognito ID token, validated by an API Gateway Cognito user pool authorizer.
+- The backend identifies the caller only from the verified token (`cognito:username`). It ignores any `userId` in the request body. `GET /apis/images/{userId}` returns `403` unless `{userId}` matches the signed-in user.
+- Self sign-up is disabled. The event operator creates one account per kiosk or display station, for example:
+  ```bash
+  aws cognito-idp admin-create-user --user-pool-id <user-pool-id> --username <station-name>
+  ```
+  Usernames may contain only letters, digits and `_ . @ + -`. A display page (`/display/<station-name>`) must be signed in as the same station account that uploads the photos.
+- The image generator admin panel (`image-generator/admin`) has its own Cognito user pool with self sign-up disabled. Every admin API call requires a signed-in administrator. See the [admin README](./image-generator/admin/README.md).
+- API stages are throttled (10 requests/second, burst 20) to limit cost. Adjust `THROTTLING_RATE_LIMIT` and `THROTTLING_BURST_LIMIT` in `gallery-backend/stacks/apigateway/apis.py` as needed.
+
+### Data retention
+
+The in-app privacy notice states that the original photograph is deleted immediately after processing and the generated image within 30 minutes. The backend enforces this as follows:
+
+| Data | How it is deleted |
+|---|---|
+| Original photo (`s3_face_images_path`) | Deleted by the face-crop Lambda as soon as the face is cropped |
+| Cropped face (`s3_face_cropped_images_path`) | Deleted by the face-swap Lambda once the result image is written |
+| Generated images (`s3_face_swapped_images_path`, `s3_result_images_path`) | Deleted by a scheduled Lambda (every 5 minutes) when older than 25 minutes |
+| Process and display records (DynamoDB) | `expires_at` TTL; the image API also stops serving a record after it expires |
+| Anything the jobs above miss | S3 lifecycle rule expires objects under the user-image prefixes after 1 day |
+
+User agreement records (name, station username, consent time) are kept as consent evidence and are not deleted automatically. Define a retention period for them and delete them when the event is over.
+
+The S3 bucket blocks all public access and rejects non-TLS requests. Images are returned only through presigned URLs that expire after 5 minutes.
+
+### After the event
+
+Delete the stacks (`cdk destroy --all`) when the event is over. The S3 bucket uses `RemovalPolicy.RETAIN`, so empty and delete it manually.
+
 
 ## Deploy
 

@@ -26,6 +26,8 @@ class DDBTables(Stack):
                 ),
                 removal_policy=RemovalPolicy.DESTROY,
                 billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+                # Items carry an epoch-seconds expiry; see stacks/retention.py
+                time_to_live_attribute='expires_at',
         )
         
         self.ddb_amazon_bedrock_gallery_display_table = dynamodb.Table(
@@ -37,6 +39,9 @@ class DDBTables(Stack):
                 ),
                 removal_policy=RemovalPolicy.DESTROY,
                 billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+                # Items carry an epoch-seconds expiry; get-image also enforces it because
+                # DynamoDB TTL deletes lazily. See stacks/retention.py
+                time_to_live_attribute='expires_at',
             )
 
         self.ddb_amazon_bedrock_gallery_display_history_table = dynamodb.Table(

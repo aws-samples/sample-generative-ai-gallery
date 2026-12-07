@@ -4,10 +4,12 @@ import os
 import urllib.request
 import urllib.error
 import io
+import time
 from datetime import datetime
 
 DDB_AMAZON_BEDROCK_GALLERY_PROCESS_TABLE_NAME = os.environ['DDB_AMAZON_BEDROCK_GALLERY_PROCESS_TABLE_NAME']
 DDB_AMAZON_BEDROCK_GALLERY_DISPLAY_TABLE_NAME = os.environ['DDB_AMAZON_BEDROCK_GALLERY_DISPLAY_TABLE_NAME']
+RETENTION_SECONDS = int(os.environ.get('RETENTION_SECONDS', '1500'))
 
 ddb_client = boto3.client('dynamodb')
 
@@ -17,10 +19,6 @@ def lambda_handler(event, context):
     result_object_key = urllib.parse.unquote_plus(encoded_object_key) # user's result image
     result_object_filename = os.path.basename(result_object_key) # result_object_filename: {current_time}-{user_id}-{theme}-{gender}-{skin}-{unique_id}.jpeg
     uuid = os.path.splitext(result_object_filename)[0]
-    userId = uuid.split('-')[1]
-    theme = uuid.split('-')[2]
-    gender = uuid.split('-')[3]
-    skin = uuid.split('-')[4]
 
     # get process image info
     ddb_response = ddb_client.query(
@@ -38,6 +36,9 @@ def lambda_handler(event, context):
         raise Exception(f"Could not find image with uuid({uuid})")
 
     process_image_info = ddb_response['Items'][0]
+    # Take userId from the record written by the authenticated upload API, not from the
+    # object key: a username that contains '-' would otherwise map to another user's entry.
+    userId = process_image_info['userId']['S']
     base_image_object_key = process_image_info['base_image_object_key']['S']
     base_story = process_image_info['base_story']['S']
     theme = process_image_info['theme']['S']
@@ -54,6 +55,7 @@ def lambda_handler(event, context):
         )
         
         current_time = datetime.now().isoformat()
+        expires_at = str(int(time.time()) + RETENTION_SECONDS)
         
         if response['Items']:
             # if there is an item, update it (#USERID#{user_id})
@@ -62,7 +64,7 @@ def lambda_handler(event, context):
                 Key={
                     'PK': {'S': f'#USERID#{userId}'}
                 },
-                UpdateExpression='SET #uuid_attr = :uuid, base_image_object_key = :base_image_object_key, result_object_key = :result_object_key, base_story = :base_story, theme = :theme, updated_at = :updated_at, gender = :gender, skin = :skin',
+                UpdateExpression='SET #uuid_attr = :uuid, base_image_object_key = :base_image_object_key, result_object_key = :result_object_key, base_story = :base_story, theme = :theme, updated_at = :updated_at, gender = :gender, skin = :skin, expires_at = :expires_at',
                 ExpressionAttributeNames={
                     '#uuid_attr': 'uuid',
                 },
@@ -74,7 +76,8 @@ def lambda_handler(event, context):
                     ':theme': {'S': theme},
                     ':gender': {'S': gender},
                     ':skin': {'S': skin},
-                    ':updated_at': {'S': current_time}
+                    ':updated_at': {'S': current_time},
+                    ':expires_at': {'N': expires_at}
                 }
             )
         else:
@@ -91,7 +94,8 @@ def lambda_handler(event, context):
                     'base_story': {'S': base_story},
                     'theme': {'S': theme},
                     'updated_at': {'S': current_time},
-                    'created_at': {'S': current_time}
+                    'created_at': {'S': current_time},
+                    'expires_at': {'N': expires_at}
                 }
             )
     except Exception as e:

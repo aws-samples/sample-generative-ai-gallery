@@ -5,19 +5,34 @@ from botocore.config import Config
 from boto3.dynamodb.conditions import Key
 from urllib.parse import unquote
 
+# Resource names come from the CloudFormation template (template.yaml).
+bucket_name = os.environ['IMAGE_BUCKET_NAME']
+prefix = os.environ.get('IMAGE_PREFIX', 'images/base-image/')
+table_name = os.environ['BASE_RESOURCE_TABLE_NAME']
+allowed_origin = os.environ['ALLOWED_ORIGIN']
+
 # S3 client configuration
-s3_config = Config(
-    region_name='us-east-1',
-    signature_version='s3v4'
-)
+s3_config = Config(signature_version='s3v4')
 s3_client = boto3.client('s3', config=s3_config)
-bucket_name = 'amazon-bedrock-gallery-global-f0154ca1'
-prefix = 'images/base-image/'
 
 # DynamoDB client configuration
-dynamodb = boto3.resource('dynamodb', region_name='us-east-1')
-table_name = 'ddb-amazon-bedrock-gallery-base-resource'
+dynamodb = boto3.resource('dynamodb')
 table = dynamodb.Table(table_name)
+
+def is_authenticated(event):
+    """Defense in depth: API Gateway's Cognito authorizer must have verified the caller."""
+    claims = (event.get('requestContext') or {}).get('authorizer', {}).get('claims') or {}
+    return bool(claims.get('sub'))
+
+def is_managed_key(key):
+    """Only base images under the configured prefix may be read or deleted."""
+    return bool(key) and key.startswith(prefix) and '..' not in key
+
+def get_key_from_path(event):
+    """The API route is /api/{proxy+}, so the image key arrives as proxy='images/<key>'."""
+    path_params = event.get('pathParameters') or {}
+    raw = path_params.get('key') or (path_params.get('proxy') or '').removeprefix('images/')
+    return unquote(raw)
 
 def generate_presigned_url(bucket, key, expiration=3600):
     try:
@@ -31,6 +46,9 @@ def generate_presigned_url(bucket, key, expiration=3600):
         return None
 
 def delete_s3_and_dynamodb_data(bucket, key):
+    if not is_managed_key(key):
+        print(f"Refusing to delete key outside {prefix}: {key}")
+        return False
     try:
         # Delete image from S3
         s3_client.delete_object(Bucket=bucket, Key=key)
@@ -178,12 +196,13 @@ def get_images(event):
 def get_image_detail(event):
     try:
         # Extract key from path
-        path_params = event.get('pathParameters') or {}
-        key = unquote(path_params.get('key', ''))
+        key = get_key_from_path(event)
         
         if not key:
             return {'success': False, 'error': 'No image key provided'}
-        
+        if not is_managed_key(key):
+            return {'success': False, 'error': 'Invalid image key'}
+
         image_url = generate_presigned_url(bucket_name, key)
         
         if not image_url:
@@ -218,8 +237,7 @@ def get_image_detail(event):
 def delete_image(event):
     try:
         # Extract key from path
-        path_params = event.get('pathParameters') or {}
-        key = unquote(path_params.get('key', ''))
+        key = get_key_from_path(event)
         
         if not key:
             return {'success': False, 'error': 'No image key provided'}
@@ -279,9 +297,9 @@ def lambda_handler(event, context):
         # Add CORS headers
         headers = {
             'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Origin': allowed_origin,
             'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, X-Amz-Date, Authorization, X-Api-Key, X-Amz-Security-Token'
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization'
         }
         
         # Handle preflight OPTIONS request
@@ -292,6 +310,13 @@ def lambda_handler(event, context):
                 'body': ''
             }
         
+        if not is_authenticated(event):
+            return {
+                'statusCode': 401,
+                'headers': headers,
+                'body': json.dumps({'success': False, 'error': 'Unauthorized'})
+            }
+
         # Route requests
         path = event.get('path', '')
         method = event.get('httpMethod', '')
@@ -328,7 +353,7 @@ def lambda_handler(event, context):
             'statusCode': 500,
             'headers': {
                 'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*'
+                'Access-Control-Allow-Origin': allowed_origin
             },
-            'body': json.dumps({'success': False, 'error': str(e)})
+            'body': json.dumps({'success': False, 'error': 'Internal server error'})
         }

@@ -35,13 +35,14 @@ ddb_tables = DDBTables(app, "DDBTables")
 # S3 Stacks
 s3_stack = S3Bucket(app, "S3Bucket")
 
+# Create the Cognito UserPool Stack (the API authorizers depend on it)
+cognito_user_pool_stack = CognitoUserPoolStack(app, "AmazonBedrockGalleryCognitoUserPoolStack")
+
 # Create the ApiGateway Stack
-api_gateway_apis_stack = ApiGatewayApisStack(app, "AmazonBedrockGalleryApiGatewayStack")
+api_gateway_apis_stack = ApiGatewayApisStack(app, "AmazonBedrockGalleryApiGatewayStack",
+                                             user_pool=cognito_user_pool_stack.user_pool)
 
 # Create the ImageProcessing Lambda Stack
 lambda_image_processing_stack = LambdaImageProcessingStack(app, "AmazonBedrockGalleryLambdaImageProcessingStack")
-
-# Create the Cognito UserPool Stack
-cognito_user_pool_stack = CognitoUserPoolStack(app, "AmazonBedrockGalleryCognitoUserPoolStack")
 
 app.synth()
